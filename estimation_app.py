@@ -1,152 +1,238 @@
 # -----------------------------
 # 📦 Libraries Import
 # -----------------------------
-import streamlit as st           # Web app banane ke liye
-from PIL import Image            # Image read/convert karne ke liye
-import numpy as np               # Arrays handle karne ke liye
-import cv2                       # Computer Vision (OpenCV)
-import io                        # Download ke liye in-memory stream
+import io
+import json
+import os
+import tempfile
+import zipfile
 
-# -----------------------------
-# 🖼️ Demo Images (Options)
-# -----------------------------
+import pandas as pd
+import streamlit as st
+from PIL import Image
+
+import pose_core as core
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+# Demo images: jo file project me maujood hogi wahi dikhegi
 DEMO_IMAGES = {
+    "Running Person": "run.jpg",
     "Standing Person": "stand.jpg",
-    "Group of People": "group.jpg",
-    "Yoga Pose": "yoga.jpg"
+    "Yoga Pose": "yoga.jpg",
 }
 
-# Body Parts mapping (OpenPose model ke hisaab se index)
-BODY_PARTS = {
-    "Nose": 0, "Neck": 1, "RShoulder": 2, "RElbow": 3, "RWrist": 4,
-    "LShoulder": 5, "LElbow": 6, "LWrist": 7, "RHip": 8, "RKnee": 9,
-    "RAnkle": 10, "LHip": 11, "LKnee": 12, "LAnkle": 13, "REye": 14,
-    "LEye": 15, "REar": 16, "LEar": 17, "Background": 18
-}
+IMAGE_TYPES = ["jpg", "jpeg", "png"]
 
-# Do body parts ko connect karne ke liye pose pairs (skeleton lines)
-POSE_PAIRS = [
-    ["Neck", "RShoulder"], ["Neck", "LShoulder"], ["RShoulder", "RElbow"],
-    ["RElbow", "RWrist"], ["LShoulder", "LElbow"], ["LElbow", "LWrist"],
-    ["Neck", "RHip"], ["RHip", "RKnee"], ["RKnee", "RAnkle"],
-    ["Neck", "LHip"], ["LHip", "LKnee"], ["LKnee", "LAnkle"],
-    ["Neck", "Nose"], ["Nose", "REye"], ["REye", "REar"],
-    ["Nose", "LEye"], ["LEye", "LEar"]
-]
-
-# Model ko fixed input size chahiye hota hai
-inWidth, inHeight = 368, 368
 
 # -----------------------------
-# 🤖 Model Load (cached)
+# 🤖 Model Load aur detection (cached)
 # -----------------------------
 @st.cache_resource
 def load_model():
-    # Pre-trained OpenPose graph load karte hain
-    return cv2.dnn.readNetFromTensorflow("graph_opt.pb")
+    return core.load_net()
 
-net = load_model()
+
+@st.cache_data(max_entries=50, show_spinner="Detecting pose...")
+def detect_cached(image, input_size):
+    return core.detect(load_model(), image, input_size)
+
+
+def to_png(image):
+    buf = io.BytesIO()
+    Image.fromarray(image).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def keypoint_table(keypoints, threshold):
+    return pd.DataFrame([
+        {"joint": n, "x": x, "y": y, "confidence": round(c, 3),
+         "detected": c > threshold}
+        for n, (x, y, c) in keypoints.items()
+    ])
+
 
 # -----------------------------
-# 🧍 Pose Detector Function
+# 🖼️ Single image result
 # -----------------------------
-@st.cache_data
-def pose_detector(frame: np.ndarray, threshold: float,
-                  line_color: tuple, line_thickness: int,
-                  point_radius: int) -> np.ndarray:
-    """
-    Human pose detect karke skeleton draw karta hai.
-    """
+def show_result(image):
+    keypoints = detect_cached(image, input_size)
+    output = core.draw_skeleton(image, keypoints, threshold, **draw_options)
+    detected = core.visible_points(keypoints, threshold)
 
-    frameWidth, frameHeight = frame.shape[1], frame.shape[0]
+    left, right = st.columns(2)
+    left.image(image, caption="Original Image", width="stretch")
+    right.image(output, caption="Detected Skeleton", width="stretch")
+    st.metric("Joints detected", f"{len(detected)} / {len(core.JOINT_NAMES)}")
+    if not detected:
+        st.warning("No joints found. Try lowering the confidence or using a clearer photo.")
 
-    # Image ko blob (NN input format) me convert karo
-    blob = cv2.dnn.blobFromImage(
-        frame, 1.0, (inWidth, inHeight),
-        (127.5, 127.5, 127.5),
-        swapRB=True, crop=False
-    )
+    table = keypoint_table(keypoints, threshold)
+    angles = pd.DataFrame(
+        [{"angle": n, "degrees": round(v, 1)}
+         for n, v in core.joint_angles(keypoints, threshold).items()])
 
-    # Model ko input do aur forward pass run karo
-    net.setInput(blob)
-    out = net.forward()
-    out = out[:, :19, :, :]   # Sirf 19 body parts ka heatmap
+    joints_tab, angles_tab = st.tabs(["📍 Joints", "📐 Angles"])
+    joints_tab.dataframe(table, hide_index=True, width="stretch")
+    if angles.empty:
+        angles_tab.info("Not enough joints detected to measure any angle.")
+    else:
+        angles_tab.caption("Angles are measured in the 2D picture, so camera view affects them.")
+        angles_tab.dataframe(angles, hide_index=True, width="stretch")
 
-    points = []
-    for i in range(len(BODY_PARTS)):
-        heatMap = out[0, i, :, :]               # Har joint ka heatmap
-        _, conf, _, point = cv2.minMaxLoc(heatMap)
+    report = {
+        "threshold": threshold,
+        "joints": table.to_dict(orient="records"),
+        "angles": angles.to_dict(orient="records"),
+    }
+    c1, c2, c3 = st.columns(3)
+    c1.download_button("📥 Image (PNG)", to_png(output), "pose_estimation.png", "image/png")
+    c2.download_button("📄 Joints (CSV)", table.to_csv(index=False), "joints.csv", "text/csv")
+    c3.download_button("🧾 Report (JSON)", json.dumps(report, indent=2), "pose.json",
+                       "application/json")
 
-        # Original image size me scale karo
-        x = int(frameWidth * point[0] / out.shape[3])
-        y = int(frameHeight * point[1] / out.shape[2])
 
-        points.append((x, y) if conf > threshold else None)
+# -----------------------------
+# 📚 Batch mode
+# -----------------------------
+def show_batch(files):
+    archive = io.BytesIO()
+    tables, failed = [], []
+    progress = st.progress(0.0)
+    with zipfile.ZipFile(archive, "w") as zf:
+        for i, file in enumerate(files, start=1):
+            try:
+                image = core.load_image(file)
+                keypoints = core.detect(load_model(), image, input_size)
+                output = core.draw_skeleton(image, keypoints, threshold, **draw_options)
+            except Exception as error:  # ek kharab file se poora batch na ruke
+                failed.append(f"{file.name}: {error}")
+            else:
+                stem = os.path.splitext(file.name)[0]
+                zf.writestr(f"{i:02d}_{stem}_pose.png", to_png(output))
+                table = keypoint_table(keypoints, threshold)
+                table.insert(0, "image", file.name)
+                tables.append(table)
+                st.image(output, caption=file.name, width="stretch")
+            progress.progress(i / len(files))
+        if tables:
+            combined = pd.concat(tables, ignore_index=True)
+            zf.writestr("joints.csv", combined.to_csv(index=False))
 
-    # Skeleton draw karna
-    for pair in POSE_PAIRS:
-        partFrom, partTo = pair
-        idFrom, idTo = BODY_PARTS[partFrom], BODY_PARTS[partTo]
+    for message in failed:
+        st.error(message)
+    if tables:
+        st.download_button("📦 Download all (ZIP)", archive.getvalue(),
+                           "pose_results.zip", "application/zip")
 
-        if points[idFrom] and points[idTo]:
-            cv2.line(frame, points[idFrom], points[idTo],
-                     line_color, line_thickness)        # Skeleton line
-            cv2.circle(frame, points[idFrom], point_radius,
-                       (0, 0, 255), -1)                  # Joints red circle
-            cv2.circle(frame, points[idTo], point_radius,
-                       (0, 0, 255), -1)
 
-    return frame
+# -----------------------------
+# 🎬 Video mode
+# -----------------------------
+def video_mode():
+    file = st.file_uploader("📤 Upload a Video", type=["mp4", "mov", "avi", "webm", "mkv"])
+    exercise = st.selectbox("Count repetitions", ["None", *core.EXERCISES])
+    max_seconds = st.slider("Process up to (seconds)", 5, 120, 30, step=5)
+    frame_step = st.slider("Process every Nth frame (higher is faster)", 1, 5, 1)
+    if exercise != "None":
+        st.caption("Film from the side with the whole body (squat) or arm (curl) visible.")
+    if file is None:
+        return
+
+    # Settings badalne par purana result na dikhe
+    key = (file.file_id, exercise, max_seconds, frame_step, threshold, input_size,
+           tuple(sorted(draw_options.items())))
+
+    if st.button("▶️ Process video", type="primary"):
+        progress = st.progress(0.0, text="Processing video...")
+        with tempfile.TemporaryDirectory() as folder:
+            source = os.path.join(folder, "input" + os.path.splitext(file.name)[1])
+            target = os.path.join(folder, "output.webm")
+            with open(source, "wb") as handle:
+                handle.write(file.getvalue())
+            try:
+                summary, rows = core.process_video(
+                    load_model(), source, target, threshold, input_size,
+                    exercise=None if exercise == "None" else exercise,
+                    max_seconds=max_seconds, frame_step=frame_step,
+                    progress=lambda v: progress.progress(v, text="Processing video..."),
+                    **draw_options)
+            except (ValueError, RuntimeError) as error:
+                st.error(str(error))
+                return
+            with open(target, "rb") as handle:
+                st.session_state["video"] = (key, handle.read(), summary, rows)
+        progress.empty()
+
+    stored = st.session_state.get("video")
+    if not stored or stored[0] != key:
+        return
+    _, data, summary, rows = stored
+    st.video(data, format="video/webm")
+    if summary["truncated"]:
+        st.info("Only the first part of the video was processed.")
+    frame_data = pd.DataFrame(rows)
+    if summary["reps"] is not None:
+        a, b = st.columns(2)
+        a.metric("Repetitions", summary["reps"])
+        b.metric("Frames with a measurable angle",
+                 f"{summary['frames_with_angle']} / {summary['frames_processed']}")
+        if summary["frames_with_angle"]:
+            st.line_chart(frame_data, x="time_s", y="angle")
+        else:
+            st.warning("The needed joints were never detected, so no reps could be counted.")
+    st.download_button("📥 Download video", data, "pose_video.webm", "video/webm")
+    st.download_button("📄 Frame data (CSV)", frame_data.to_csv(index=False),
+                       "frames.csv", "text/csv")
+
 
 # -----------------------------
 # 🎨 Streamlit UI
 # -----------------------------
+st.set_page_config(page_title="Human Pose Estimation", page_icon="🕺", layout="wide")
 st.title("🕺 Human Pose Estimation App")
-st.write("Upload your image or select a demo image to detect human poses.")
+st.write("Detect the pose of **one person** in a photo, webcam snapshot or video.")
 
-# Sidebar controls
 st.sidebar.header("⚙️ Settings")
-
-# Threshold confidence
-threshold = st.sidebar.slider("Detection Confidence (%)", 10, 100, 20, step=5) / 100.0
-
-# Skeleton customization
+mode = st.sidebar.radio("Mode", ["Image", "Webcam", "Batch", "Video"])
+threshold = st.sidebar.slider("Detection Confidence (%)", 5, 95, 20, step=5) / 100.0
+input_size = st.sidebar.select_slider(
+    "Model input size", options=[256, 368, 432, 496], value=368,
+    help="Larger is slower. It can change which joints are found, so try a few.")
 line_thickness = st.sidebar.slider("Line Thickness", 1, 10, 3)
 point_radius = st.sidebar.slider("Joint Point Size", 2, 15, 5)
-
-# Color picker (Streamlit returns hex, convert to BGR tuple)
 hex_color = st.sidebar.color_picker("Skeleton Line Color", "#00FF00")
-line_color = tuple(int(hex_color.lstrip('#')[i:i+2], 16) for i in (0, 2, 4))[::-1]
+skeleton_only = st.sidebar.checkbox("Skeleton only (black background)")
 
-# Image upload or demo selection
-img_file = st.file_uploader("📤 Upload an Image", type=["jpg", "jpeg", "png"])
-if img_file is not None:
-    image = np.array(Image.open(img_file))
-else:
-    demo_choice = st.selectbox("Or select a demo image:", list(DEMO_IMAGES.keys()))
+draw_options = {
+    "line_color": tuple(int(hex_color[i:i + 2], 16) for i in (1, 3, 5)),
+    "line_thickness": line_thickness,
+    "point_radius": point_radius,
+    "skeleton_only": skeleton_only,
+}
+
+if mode == "Image":
+    img_file = st.file_uploader("📤 Upload an Image", type=IMAGE_TYPES)
+    if img_file is None:
+        demos = {k: os.path.join(HERE, v) for k, v in DEMO_IMAGES.items()
+                 if os.path.exists(os.path.join(HERE, v))}
+        if not demos:
+            st.info("Upload an image to begin.")
+            st.stop()
+        img_file = demos[st.selectbox("Or select a demo image:", list(demos))]
     try:
-        image = np.array(Image.open(DEMO_IMAGES[demo_choice]))
-    except FileNotFoundError:
-        st.error("Demo image missing! Please upload manually.")
+        image = core.load_image(img_file)
+    except OSError:
+        st.error("This file could not be read as an image.")
         st.stop()
-
-# Show original image
-st.subheader("📸 Original Image")
-st.image(image, caption="Original Image", use_column_width=True)
-
-# Processing with spinner
-with st.spinner("Detecting poses..."):
-    output = pose_detector(image.copy(), threshold, line_color, line_thickness, point_radius)
-
-# Show output
-st.subheader("✅ Pose Estimated")
-st.image(output, caption="Detected Skeleton", use_column_width=True)
-
-
-
-# Download button
-buf = io.BytesIO()
-result_img = Image.fromarray(output)
-result_img.save(buf, format="PNG")
-byte_im = buf.getvalue()
-st.download_button("📥 Download Result", data=byte_im, file_name="pose_estimation.png", mime="image/png")
+    show_result(image)
+elif mode == "Webcam":
+    snapshot = st.camera_input("📷 Take a picture")
+    if snapshot is not None:
+        show_result(core.load_image(snapshot))
+elif mode == "Batch":
+    files = st.file_uploader("📤 Upload Images", type=IMAGE_TYPES, accept_multiple_files=True)
+    if files:
+        show_batch(files)
+else:
+    video_mode()
